@@ -1,0 +1,352 @@
+From ebc25d5f1f25d15b185156485d4d210e0c0c8154 Mon Sep 17 00:00:00 2001
+From: nbschool2026 <nbschool2026@gmail.com>
+Date: Sun, 13 Dec 2026 22:47:56 +0200
+Subject: [PATCH] Prepare verified Google Sites public document migration
+
+---
+ cms/scripts/import-public-documents.cjs      | 81 ++++++++++++++++++++
+ cms/scripts/public-document-import-utils.cjs | 47 ++++++++++++
+ cms/src/document-preview-conversion.ts       | 14 ++--
+ docs/public-documents-import.md              | 61 +++++++++++++++
+ frontend/src/pages/PublicInfoPage.jsx        |  6 +-
+ tests/public-document-import.test.cjs        | 41 ++++++++++
+ 6 files changed, 242 insertions(+), 8 deletions(-)
+ create mode 100644 cms/scripts/import-public-documents.cjs
+ create mode 100644 cms/scripts/public-document-import-utils.cjs
+ create mode 100644 docs/public-documents-import.md
+ create mode 100644 tests/public-document-import.test.cjs
+
+diff --git a/cms/scripts/import-public-documents.cjs b/cms/scripts/import-public-documents.cjs
+new file mode 100644
+index 0000000..959c21f
+--- /dev/null
++++ b/cms/scripts/import-public-documents.cjs
+@@ -0,0 +1,81 @@
++const fs = require('node:fs/promises');
++const path = require('node:path');
++const { execFileSync } = require('node:child_process');
++const { readPackage, sha256, findExisting } = require('./public-document-import-utils.cjs');
++
++const uid = 'api::public-document.public-document';
++
++async function main() {
++  const input = process.argv[2];
++  if (!input) throw new Error('Usage (from cms/): node scripts/import-public-documents.cjs /path/to/manifest.json [--apply]');
++  const manifest = await readPackage(path.resolve(input));
++  console.log(`Verified ${manifest.documents.length} documents and all file checksums.`);
++  if (!process.argv.includes('--apply')) { console.log('Dry run: no CMS data changed. Add --apply to import.'); return; }
++
++  // Load production configuration only after validating the complete package.
++  process.loadEnvFile(path.resolve('.env'));
++  if ((process.env.DATABASE_CLIENT || 'sqlite') !== 'sqlite') throw new Error('This importer requires a SQLite backup; unsupported database client.');
++  if (manifest.documents.some((item) => item.mime !== 'application/pdf')) execFileSync(process.env.LIBREOFFICE_PATH || 'soffice', ['--version'], { timeout: 15000, stdio: 'ignore', windowsHide: true });
++  const databaseFile = path.resolve(process.env.DATABASE_FILENAME || '.tmp/data.db');
++  await fs.access(databaseFile);
++  const backupDirectory = path.resolve('.tmp', `public-documents-before-${new Date().toISOString().replace(/[:.]/g, '-')}`);
++  await fs.mkdir(backupDirectory, { recursive: true });
++  const Database = require('better-sqlite3');
++  const database = new Database(databaseFile, { readonly: true, fileMustExist: true });
++  try { await database.backup(path.join(backupDirectory, 'data.db')); } finally { database.close(); }
++  console.log(`Current database backed up: ${backupDirectory}`);
++
++  const { compileStrapi, createStrapi } = require('@strapi/strapi');
++  const app = createStrapi(await compileStrapi());
++  const journal = { backupDirectory, created: [], skipped: [], failed: null };
++  try {
++    await app.load();
++    const existing = await app.db.query(uid).findMany({ where: { locale: 'uk' }, populate: ['file'] });
++    await fs.writeFile(path.join(backupDirectory, 'public-documents.json'), JSON.stringify(existing, null, 2));
++    const hashes = new Map();
++    for (const record of existing) {
++      const file = record.file;
++      if (file?.url?.startsWith('/uploads/') && !hashes.has(file.id)) {
++        const filePath = path.join(process.cwd(), 'public', 'uploads', path.basename(decodeURIComponent(file.url)));
++        hashes.set(file.id, await sha256(filePath));
++      }
++    }
++    const uploadService = app.plugin('upload').service('upload');
++    for (const item of manifest.documents) {
++      const match = findExisting(existing, item, hashes);
++      if (match) {
++        // Only resume publishing records owned by this import; existing content
++        // matched by file checksum keeps its title, category and publication state.
++        if (match.slug === item.slug) await app.documents(uid).publish({ documentId: match.documentId, locale: 'uk' });
++        journal.skipped.push({ sourceId: item.sourceId, documentId: match.documentId });
++        console.log(`Already present: ${item.title}`);
++      } else {
++        journal.failed = { sourceId: item.sourceId, title: item.title };
++        const [file] = await uploadService.upload({
++          data: { fileInfo: { name: item.originalName, alternativeText: item.title } },
++          files: { filepath: item.absoluteFile, originalFilename: item.originalName, mimetype: item.mime, size: item.bytes },
++        });
++        const data = { title: item.title, slug: item.slug, category: item.category, description: item.description, url: item.url, type: 'pdf', icon: 'description', file: file.id, order: item.order };
++        const record = await app.documents(uid).create({ locale: 'uk', data });
++        await app.documents(uid).publish({ documentId: record.documentId, locale: 'uk' });
++        existing.push({ ...data, documentId: record.documentId, file });
++        hashes.set(file.id, item.sha256);
++        journal.created.push({ sourceId: item.sourceId, documentId: record.documentId });
++        console.log(`Published: ${item.title}`);
++      }
++      journal.failed = null;
++      await fs.writeFile(path.join(backupDirectory, 'import-result.json'), JSON.stringify(journal, null, 2));
++    }
++    const published = await app.db.query(uid).findMany({ where: { locale: 'uk', publishedAt: { $notNull: true } }, populate: ['file'] });
++    const publishedHashes = new Map();
++    for (const record of published) if (record.file && hashes.has(record.file.id)) publishedHashes.set(record.file.id, hashes.get(record.file.id));
++    for (const item of manifest.documents) if (!findExisting(published, item, publishedHashes)) throw new Error(`Post-import verification failed: ${item.title}`);
++    console.log(`Complete: ${journal.created.length} created, ${journal.skipped.length} already present. All ${manifest.documents.length} documents verified published.`);
++  } catch (error) {
++    journal.error = error.message;
++    await fs.writeFile(path.join(backupDirectory, 'import-result.json'), JSON.stringify(journal, null, 2));
++    throw error;
++  } finally { await app.destroy(); }
++}
++
++main().catch((error) => { console.error(error); process.exitCode = 1; });
+diff --git a/cms/scripts/public-document-import-utils.cjs b/cms/scripts/public-document-import-utils.cjs
+new file mode 100644
+index 0000000..ef43cf0
+--- /dev/null
++++ b/cms/scripts/public-document-import-utils.cjs
+@@ -0,0 +1,47 @@
++const fs = require('node:fs/promises');
++const path = require('node:path');
++const crypto = require('node:crypto');
++
++const mimeTypes = {
++  '.pdf': 'application/pdf', '.doc': 'application/msword',
++  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
++  '.ppt': 'application/vnd.ms-powerpoint', '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
++  '.xls': 'application/vnd.ms-excel', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
++};
++
++function safeFile(root, relative) {
++  if (typeof relative !== 'string' || !relative || relative.includes('\\') || path.isAbsolute(relative)) throw new Error('Invalid package file path');
++  const absolute = path.resolve(root, relative);
++  if (!absolute.startsWith(path.resolve(root) + path.sep)) throw new Error('Package file escapes its directory');
++  return absolute;
++}
++
++async function sha256(file) {
++  return crypto.createHash('sha256').update(await fs.readFile(file)).digest('hex');
++}
++
++async function readPackage(manifestPath) {
++  const root = path.dirname(path.resolve(manifestPath));
++  const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
++  if (manifest.version !== 1 || !Array.isArray(manifest.documents) || !manifest.documents.length) throw new Error('Invalid or empty manifest');
++  const ids = new Set();
++  for (const item of manifest.documents) {
++    if (!item.sourceId || ids.has(item.sourceId) || !item.title?.trim() || !item.category?.trim() || !/^https:\/\//.test(item.url || '') || !/^[a-f0-9]{64}$/.test(item.sha256 || '')) throw new Error(`Invalid manifest item: ${item.sourceId}`);
++    ids.add(item.sourceId);
++    item.absoluteFile = safeFile(root, item.file);
++    item.mime = mimeTypes[path.extname(item.file).toLowerCase()];
++    if (!item.mime) throw new Error(`Unsupported file: ${item.file}`);
++    const realRoot = await fs.realpath(root); const realFile = await fs.realpath(item.absoluteFile);
++    if (!realFile.startsWith(realRoot + path.sep)) throw new Error('Package symlink escapes its directory');
++    const stat = await fs.stat(item.absoluteFile);
++    if (stat.size !== item.bytes || await sha256(item.absoluteFile) !== item.sha256) throw new Error(`File size/checksum mismatch: ${item.file}`);
++    item.slug = `bilousnew-${crypto.createHash('sha256').update(item.sourceId).digest('hex').slice(0, 24)}`;
++  }
++  return manifest;
++}
++
++function findExisting(items, item, hashes) {
++  return items.find((existing) => existing.url === item.url || existing.slug === item.slug || hashes.get(existing.file?.id) === item.sha256);
++}
++
++module.exports = { safeFile, sha256, readPackage, findExisting };
+diff --git a/cms/src/document-preview-conversion.ts b/cms/src/document-preview-conversion.ts
+index f0dc560..74b9df4 100644
+--- a/cms/src/document-preview-conversion.ts
++++ b/cms/src/document-preview-conversion.ts
+@@ -11,6 +11,10 @@ const documentUid = 'api::public-document.public-document';
+ const officeMimeTypes = new Set([
+   'application/msword',
+   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
++  'application/vnd.ms-powerpoint',
++  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
++  'application/vnd.ms-excel',
++  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+ ]);
+ 
+ export function registerDocumentPreviewConversion(strapi: any) {
+@@ -32,8 +36,8 @@ export function registerDocumentPreviewConversion(strapi: any) {
+       data.previewPdf = null;
+       return next();
+     }
+-    if (!officeMimeTypes.has(original.mime) && !/\.docx?$/i.test(original.ext || '')) {
+-      throw new errors.ApplicationError('Для публічного документа підтримуються PDF, DOC і DOCX.');
++    if (!officeMimeTypes.has(original.mime) && !/\.(docx?|pptx?|xlsx?)$/i.test(original.ext || '')) {
++      throw new errors.ApplicationError('Для публічного документа підтримуються PDF, DOC, DOCX, PPT, PPTX, XLS і XLSX.');
+     }
+ 
+     const preview = await convertAndUpload(strapi, original);
+@@ -70,7 +74,7 @@ async function convertAndUpload(strapi: any, original: any) {
+ 
+   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'school-document-'));
+   try {
+-    const extension = /\.docx$/i.test(original.ext || '') ? '.docx' : '.doc';
++    const extension = /^\.(docx?|pptx?|xlsx?)$/i.test(original.ext || '') ? original.ext.toLowerCase() : '.doc';
+     const input = path.join(tempDir, `source${extension}`);
+     const output = path.join(tempDir, 'source.pdf');
+     await fs.copyFile(source, input);
+@@ -78,8 +82,8 @@ async function convertAndUpload(strapi: any, original: any) {
+       ? 'C:\\Program Files\\LibreOffice\\program\\soffice.com' : 'soffice');
+     await execFileAsync(soffice, [
+       `-env:UserInstallation=${pathToFileURL(path.join(tempDir, 'profile')).href}`,
+-      '--headless', '--convert-to', 'pdf:writer_pdf_Export', '--outdir', tempDir, input,
+-    ], { timeout: 90000, windowsHide: true });
++      '--headless', '--convert-to', 'pdf', '--outdir', tempDir, input,
++    ], { timeout: 180000, windowsHide: true });
+     const result = await waitForPdf(output);
+     if (result.length < 100 || result.subarray(0, 5).toString() !== '%PDF-') {
+       throw new Error('Конвертер не створив PDF-файл.');
+diff --git a/docs/public-documents-import.md b/docs/public-documents-import.md
+new file mode 100644
+index 0000000..34360f3
+--- /dev/null
++++ b/docs/public-documents-import.md
+@@ -0,0 +1,61 @@
++# Перенесення документів зі старого Google Sites
++
++Пакет `public-documents-import-2026-12-13` містить 40 документів: 29 оригіналів PDF/Word/PowerPoint/Excel, 10 PDF-копій текстових відомостей та PDF-пам’ятку з оригінального зображення. Два Word-документи «Положення», один річний звіт і зображення дошки оголошень залишилися недоступними; точні посилання та причини є в `manifest.json` у полі `unavailable`.
++
++Пакет додає документи до української колекції «Публічна інформація». Існуючі записи не видаляються й не перезаписуються. Дублікати визначаються за SHA-256 вмісту файла, а повторно імпортовані записи — за сталим ідентифікатором джерела. Перед початком імпортер перевіряє весь пакет та створює узгоджену резервну копію SQLite у `cms/.tmp/public-documents-before-*/data.db`. Звіт і список попередніх документів зберігаються поруч із копією.
++
++## Підготовка
++
++Потрібні Node.js 22, встановлені залежності CMS та LibreOffice (`soffice --version`). PDF-копії Office-документів створюються штатним механізмом CMS; ця версія підтримує також PPT/PPTX і XLS/XLSX. Два звіти займають приблизно по 90 МіБ, тому перетворення може тривати кілька хвилин.
++
++Спочатку відправте коміт із кодом у GitHub і передайте архів на сервер. Самі документи не комітяться до Git:
++
++```powershell
++cd "C:\Users\nbschool\Documents\Codex\2026-11-06\new-chat-2\work\nb-school-site"
++& "C:\Program Files\Git\cmd\git.exe" push origin main
++
++scp "C:\Users\nbschool\Documents\Codex\2026-11-06\new-chat-2\outputs\public-documents-import-2026-12-13.tar.gz" ubuntu@nb-school.duckdns.org:/tmp/
++```
++
++За потреби додайте до `scp` свій звичний параметр `-i` із шляхом до SSH-ключа.
++
++## На сервері
++
++Виконуйте по черзі; у разі помилки зупиніться й перегляньте її текст.
++
++```bash
++cd /opt/nb-school-site
++git pull --ff-only origin main
++tar -xzf /tmp/public-documents-import-2026-12-13.tar.gz -C /tmp
++
++cd cms
++npm run build
++soffice --version
++
++# Тільки перевірка файлів; базу не змінює.
++node scripts/import-public-documents.cjs /tmp/public-documents-import-2026-12-13/manifest.json
++```
++
++Після успішної перевірки запустіть імпорт. На цей час CMS буде недоступна:
++
++```bash
++sudo systemctl stop nb-school-cms
++node scripts/import-public-documents.cjs /tmp/public-documents-import-2026-12-13/manifest.json --apply
++sudo systemctl start nb-school-cms
++```
++
++Якщо імпорт завершився помилкою, також запустіть `sudo systemctl start nb-school-cms`. Скопіюйте текст помилки та шлях до `import-result.json`. Уже створені документи залишаться збереженими; повторний запуск продовжить імпорт без дублікатів.
++
++Після успішного імпорту перебудуйте frontend:
++
++```bash
++cd /opt/nb-school-site/frontend
++npm run build
++sudo systemctl reload caddy
++```
++
++Перевірте `/public-info`: пошук, фільтри категорій, завантаження оригіналу та PDF-перегляд. Перезавантажте сторінку через Ctrl+F5. На момент підготовки пакета три файли точно збігалися з наявними за SHA-256; за незмінної бази очікується 37 нових записів. Реальні підсумки та перевірка публікації всіх 40 матеріалів виводяться імпортером.
++
++## Межі перевірки
++
++Локально перевірено контрольні суми всіх файлів, повторне виявлення дублікатів, захист шляхів, тестовий запуск без запису до CMS, production-збірку frontend та вигляд PDF-копій текстових сторінок. Виконання імпорту і LibreOffice-конвертацію на робочому сервері потрібно перевірити під час наведених команд.
+diff --git a/frontend/src/pages/PublicInfoPage.jsx b/frontend/src/pages/PublicInfoPage.jsx
+index 4d2eb76..b73f93e 100644
+--- a/frontend/src/pages/PublicInfoPage.jsx
++++ b/frontend/src/pages/PublicInfoPage.jsx
+@@ -2,7 +2,7 @@ import React from 'react';
+ import { useEffect, useRef, useState } from 'react';
+ import DocumentCard from '../components/DocumentCard.jsx';
+ import MaterialIcon from '../components/MaterialIcon.jsx';
+-import { fetchCollectionLocalized } from '../lib/api.js';
++import { fetchCollectionLocalizedAll } from '../lib/api.js';
+ import { useLocale } from '../lib/locale.jsx';
+ 
+ const publicInfoCategories = [
+@@ -42,7 +42,7 @@ export default function PublicInfoPage() {
+   useEffect(() => {
+     let active = true;
+     setStatus('loading');
+-    fetchCollectionLocalized('/public-documents', 'populate[0]=file&populate[1]=previewPdf&sort=order:asc&pagination[pageSize]=100', locale).then((data) => {
++    fetchCollectionLocalizedAll('/public-documents', 'populate[0]=file&populate[1]=previewPdf&sort=order:asc', locale).then((data) => {
+       if (active) { setDocuments(data); setStatus('ready'); }
+     }).catch(() => { if (active) setStatus('error'); });
+     return () => { active = false; };
+@@ -81,7 +81,7 @@ export default function PublicInfoPage() {
+               <span>{t('Категорія')}</span>
+               <select value={category} onChange={(event) => setCategory(event.target.value)}>
+                 <option value="">{t('Усі категорії')}</option>
+-                {publicInfoCategories.map((item) => <option key={item} value={item}>{item}</option>)}
++                {[...new Set([...publicInfoCategories, ...documents.map((document) => document.category).filter(Boolean)])].map((item) => <option key={item} value={item}>{item}</option>)}
+               </select>
+             </label>
+           </div>
+diff --git a/tests/public-document-import.test.cjs b/tests/public-document-import.test.cjs
+new file mode 100644
+index 0000000..0e5e247
+--- /dev/null
++++ b/tests/public-document-import.test.cjs
+@@ -0,0 +1,41 @@
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('node:fs/promises');
++const os = require('node:os');
++const path = require('node:path');
++const crypto = require('node:crypto');
++const { safeFile, readPackage, findExisting } = require('../cms/scripts/public-document-import-utils.cjs');
++
++test('package validation rejects tampering before any CMS is loaded', async () => {
++  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'document-import-test-'));
++  try {
++    const data = Buffer.from('%PDF-1.4 test fixture');
++    await fs.writeFile(path.join(root, 'original.pdf'), data);
++    const item = { sourceId: 'known-source', title: 'Document', category: 'Category', url: 'https://example.com/doc', file: 'original.pdf', bytes: data.length, sha256: crypto.createHash('sha256').update(data).digest('hex') };
++    const file = path.join(root, 'manifest.json');
++    await fs.writeFile(file, JSON.stringify({ version: 1, documents: [item] }));
++    const result = await readPackage(file);
++    assert.equal(result.documents[0].mime, 'application/pdf');
++    await fs.appendFile(path.join(root, 'original.pdf'), 'tampered');
++    await assert.rejects(readPackage(file), /checksum mismatch/);
++  } finally { await fs.rm(root, { recursive: true, force: true }); }
++});
++
++test('package paths cannot escape the supplied package directory', () => {
++  const root = path.resolve('package');
++  for (const value of ['../secret.pdf', 'files/../../secret.pdf', 'C:\\secret.pdf', '/secret.pdf']) assert.throws(() => safeFile(root, value), /path|escapes/);
++  assert.equal(safeFile(root, 'files/document.pdf'), path.join(root, 'files', 'document.pdf'));
++});
++
++test('existing documents match by content even when file names and titles differ', () => {
++  const existing = [{ documentId: 'existing-license', title: 'Original title', file: { id: 40 } }];
++  const item = { url: 'https://example.com/source', slug: 'import-slug', sha256: 'same-content' };
++  assert.equal(findExisting(existing, item, new Map([[40, 'same-content']])).documentId, 'existing-license');
++  assert.equal(findExisting(existing, { ...item, sha256: 'different-content' }, new Map([[40, 'same-content']])), undefined);
++});
++
++test('repeated imports identify already imported records by their stable source slug', () => {
++  const item = { url: 'https://example.com/source', slug: 'bilousnew-stable', sha256: 'content' };
++  const existing = [{ documentId: 'imported', slug: item.slug }];
++  assert.equal(findExisting(existing, item, new Map()).documentId, 'imported');
++});
+-- 
+2.56.0.windows.4
+

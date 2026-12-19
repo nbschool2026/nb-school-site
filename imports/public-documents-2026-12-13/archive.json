@@ -1,0 +1,27 @@
+{
+  "archiveName": "public-documents-import-2026-12-13.tar.gz",
+  "bytes": 210577296,
+  "sha256": "380684ed67e6c3163395ab822fdcf39061e2ed5cdcc47ed8c0318d9545c4b6d4",
+  "parts": [
+    {
+      "name": "archive.part001",
+      "bytes": 67108864,
+      "sha256": "5043af6656b4b2aaf15c80a1a5ae62d7adb96149f37149c5f2aaaf9a764c015a"
+    },
+    {
+      "name": "archive.part002",
+      "bytes": 67108864,
+      "sha256": "65876949c1bb4ba695cbf72599fa85376956e7ac10f153f917fc6d677a090d14"
+    },
+    {
+      "name": "archive.part003",
+      "bytes": 67108864,
+      "sha256": "cd6c47355338d42fe0970a95573e6492cf511d6f9629c4b6edb6b9afcb2a23ae"
+    },
+    {
+      "name": "archive.part004",
+      "bytes": 9250704,
+      "sha256": "ecb762fb130391afeafc7356b3b7e43dd3f557920bfe9881be995e9bb4fb5a52"
+    }
+  ]
+}
