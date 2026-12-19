@@ -1,5 +1,18 @@
 # Перенесення документів зі старого Google Sites
 
+## Прибирання службових приміток після імпорту
+
+Після отримання оновленого коду виконайте з `cms/`:
+
+```bash
+node scripts/clean-public-documents.cjs
+sudo systemctl stop nb-school-cms
+node scripts/clean-public-documents.cjs --apply
+sudo systemctl start nb-school-cms
+```
+
+Скрипт перевіряє 11 PDF із `imports/public-documents-clean/`, створює резервну копію бази й оновлює наявні документи. Прибираються службові згадки про походження в описах CMS і PDF, дати перенесення й посилання на Google Sites. Великий архів не потрібно завантажувати повторно. Свіжі імпорти автоматично використовують оновлені PDF. Докладні умови перевірки та дії при помилці: `imports/public-documents-clean/README.md`.
+
 ## Отримання пакета з Git
 
 Пакет також збережено в `imports/public-documents-2026-12-13/` чотирма частинами по 64 МіБ або менше разом із `import-code.patch`. Після push комітів достатньо виконати на сервері:

@@ -1,7 +1,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { readPackage, sha256, findExisting } = require('./public-document-import-utils.cjs');
+const { readPackage, sha256, findExisting, readCleanupPackage, cleanupData } = require('./public-document-import-utils.cjs');
 
 const uid = 'api::public-document.public-document';
 
@@ -9,6 +9,12 @@ async function main() {
   const input = process.argv[2];
   if (!input) throw new Error('Usage (from cms/): node scripts/import-public-documents.cjs /path/to/manifest.json [--apply]');
   const manifest = await readPackage(path.resolve(input));
+  const clean = await readCleanupPackage(path.resolve(__dirname, '../../imports/public-documents-clean/manifest.json'));
+  const cleanById = new Map(clean.documents.map((item) => [item.sourceId, item]));
+  manifest.documents = manifest.documents.map((item) => {
+    const replacement = cleanById.get(item.sourceId);
+    return replacement?.file ? { ...item, file: replacement.file, absoluteFile: replacement.absoluteFile, mime: replacement.mime, bytes: replacement.bytes, sha256: replacement.sha256 } : item;
+  });
   console.log(`Verified ${manifest.documents.length} documents and all file checksums.`);
   if (!process.argv.includes('--apply')) { console.log('Dry run: no CMS data changed. Add --apply to import.'); return; }
 
@@ -56,6 +62,7 @@ async function main() {
           files: { filepath: item.absoluteFile, originalFilename: item.originalName, mimetype: item.mime, size: item.bytes },
         });
         const data = { title: item.title, slug: item.slug, category: item.category, description: item.description, url: item.url, type: 'pdf', icon: 'description', file: file.id, order: item.order };
+        Object.assign(data, cleanupData(data));
         const record = await app.documents(uid).create({ locale: 'uk', data });
         await app.documents(uid).publish({ documentId: record.documentId, locale: 'uk' });
         existing.push({ ...data, documentId: record.documentId, file });

@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { safeFile, readPackage, findExisting } = require('../cms/scripts/public-document-import-utils.cjs');
+const { safeFile, readPackage, findExisting, cleanupData, readCleanupPackage, sourceSlug } = require('../cms/scripts/public-document-import-utils.cjs');
 
 test('package validation rejects tampering before any CMS is loaded', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'document-import-test-'));
@@ -38,4 +38,22 @@ test('repeated imports identify already imported records by their stable source 
   const item = { url: 'https://example.com/source', slug: 'bilousnew-stable', sha256: 'content' };
   const existing = [{ documentId: 'imported', slug: item.slug }];
   assert.equal(findExisting(existing, item, new Map()).documentId, 'imported');
+});
+
+test('cleanup removes legacy descriptions and links while preserving custom descriptions and useful links', () => {
+  assert.deepEqual(cleanupData({ description: 'Архівна копія текстових відомостей старого сайту станом на 13.12.2026.', url: 'https://sites.google.com/view/bilousnew/публічна-інформація' }), { description: 'Документ Новобілоуського ліцею.', url: null });
+  assert.deepEqual(cleanupData({ description: 'Документ зі старого сайту Новобілоуського ліцею.', url: 'https://drive.google.com/file/d/file/view' }), { description: 'Документ Новобілоуського ліцею.' });
+  assert.deepEqual(cleanupData({ description: 'Правила прийому учнів.', url: 'https://nb-school.duckdns.org/public-info' }), {});
+  assert.deepEqual(cleanupData({ url: 'https://sites.google.com/view/bilousnew-other' }), {});
+});
+
+test('cleared source URLs never make unrelated documents match each other', () => {
+  assert.equal(findExisting([{ documentId: 'unrelated', url: null }], { url: null, slug: 'imported', sha256: 'hash' }, new Map()), undefined);
+});
+
+test('all replacement PDFs pass validation and retain the original stable identities', async () => {
+  const manifest = await readCleanupPackage(path.resolve(__dirname, '../imports/public-documents-clean/manifest.json'));
+  assert.equal(manifest.documents.length, 40);
+  assert.equal(manifest.documents.filter((item) => item.file).length, 11);
+  for (const item of manifest.documents) assert.equal(item.slug, sourceSlug(item.sourceId));
 });
