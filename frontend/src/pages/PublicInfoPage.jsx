@@ -2,7 +2,7 @@ import React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import DocumentCard from '../components/DocumentCard.jsx';
 import MaterialIcon from '../components/MaterialIcon.jsx';
-import { fetchCollectionLocalized } from '../lib/api.js';
+import { fetchCollectionLocalizedAll } from '../lib/api.js';
 import { useLocale } from '../lib/locale.jsx';
 
 const publicInfoCategories = [
@@ -42,7 +42,7 @@ export default function PublicInfoPage() {
   useEffect(() => {
     let active = true;
     setStatus('loading');
-    fetchCollectionLocalized('/public-documents', 'populate[0]=file&populate[1]=previewPdf&sort=order:asc&pagination[pageSize]=100', locale).then((data) => {
+    fetchCollectionLocalizedAll('/public-documents', 'populate[0]=file&populate[1]=previewPdf&sort=order:asc', locale).then((data) => {
       if (active) { setDocuments(data); setStatus('ready'); }
     }).catch(() => { if (active) setStatus('error'); });
     return () => { active = false; };
@@ -81,7 +81,7 @@ export default function PublicInfoPage() {
               <span>{t('Категорія')}</span>
               <select value={category} onChange={(event) => setCategory(event.target.value)}>
                 <option value="">{t('Усі категорії')}</option>
-                {publicInfoCategories.map((item) => <option key={item} value={item}>{item}</option>)}
+                {[...new Set([...publicInfoCategories, ...documents.map((document) => document.category).filter(Boolean)])].map((item) => <option key={item} value={item}>{item}</option>)}
               </select>
             </label>
           </div>

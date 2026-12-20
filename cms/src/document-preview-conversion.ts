@@ -11,6 +11,10 @@ const documentUid = 'api::public-document.public-document';
 const officeMimeTypes = new Set([
   'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 ]);
 
 export function registerDocumentPreviewConversion(strapi: any) {
@@ -32,8 +36,8 @@ export function registerDocumentPreviewConversion(strapi: any) {
       data.previewPdf = null;
       return next();
     }
-    if (!officeMimeTypes.has(original.mime) && !/\.docx?$/i.test(original.ext || '')) {
-      throw new errors.ApplicationError('Для публічного документа підтримуються PDF, DOC і DOCX.');
+    if (!officeMimeTypes.has(original.mime) && !/\.(docx?|pptx?|xlsx?)$/i.test(original.ext || '')) {
+      throw new errors.ApplicationError('Для публічного документа підтримуються PDF, DOC, DOCX, PPT, PPTX, XLS і XLSX.');
     }
 
     const preview = await convertAndUpload(strapi, original);
@@ -70,7 +74,7 @@ async function convertAndUpload(strapi: any, original: any) {
 
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'school-document-'));
   try {
-    const extension = /\.docx$/i.test(original.ext || '') ? '.docx' : '.doc';
+    const extension = /^\.(docx?|pptx?|xlsx?)$/i.test(original.ext || '') ? original.ext.toLowerCase() : '.doc';
     const input = path.join(tempDir, `source${extension}`);
     const output = path.join(tempDir, 'source.pdf');
     await fs.copyFile(source, input);
@@ -78,8 +82,8 @@ async function convertAndUpload(strapi: any, original: any) {
       ? 'C:\\Program Files\\LibreOffice\\program\\soffice.com' : 'soffice');
     await execFileAsync(soffice, [
       `-env:UserInstallation=${pathToFileURL(path.join(tempDir, 'profile')).href}`,
-      '--headless', '--convert-to', 'pdf:writer_pdf_Export', '--outdir', tempDir, input,
-    ], { timeout: 90000, windowsHide: true });
+      '--headless', '--convert-to', 'pdf', '--outdir', tempDir, input,
+    ], { timeout: 180000, windowsHide: true });
     const result = await waitForPdf(output);
     if (result.length < 100 || result.subarray(0, 5).toString() !== '%PDF-') {
       throw new Error('Конвертер не створив PDF-файл.');
