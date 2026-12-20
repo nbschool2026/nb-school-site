@@ -119,11 +119,40 @@ function fieldHash(data: Record<string, unknown>): string {
   return createHash('sha256').update(JSON.stringify(data)).digest('hex');
 }
 
+export async function syncEnglishTranslation(strapi: any, uid: string, documentId: string): Promise<'translated' | 'manual' | 'missing'> {
+  const fields = fieldsByType[uid];
+  if (!fields) throw new Error(`Unsupported content type: ${uid}`);
+  const documents = strapi.documents(uid);
+  const source = await documents.findOne({ documentId, locale: 'uk', status: 'published' });
+  if (!source) return 'missing';
+  const existing = await documents.findOne({ documentId, locale: 'en' });
+  const key = `auto_translation_${uid}_${documentId}`;
+  const state = strapi.store({ type: 'core', name: 'school_site' });
+  const saved = await state.get({ key }) as string | { hash?: string; pending?: boolean } | null;
+  const previousHash = typeof saved === 'string' ? saved : saved?.hash;
+  const pending = typeof saved === 'object' && saved?.pending;
+  const currentFields = Object.fromEntries(fields.map((field) => [field, existing?.[field] ?? null]));
+  if (uid === 'api::event.event') currentFields.slug = existing?.slug ?? null;
+  // Preserve pre-existing translations and later manual edits.
+  if (existing && !pending && (!previousHash || previousHash !== fieldHash(currentFields))) return 'manual';
+
+  const data: Record<string, string | null> = {};
+  for (const field of fields) {
+    const value = source[field];
+    data[field] = typeof value === 'string' ? await translateText(value) : null;
+  }
+  if (uid === 'api::event.event') data.slug = englishSlug(data.title || source.title, documentId);
+  // A failed write may leave an English draft. Keep it marked for a later retry.
+  await state.set({ key, value: { hash: previousHash, pending: true } });
+  await documents.update({ documentId, locale: 'en', data, status: 'published' });
+  await state.set({ key, value: { hash: fieldHash(data) } });
+  return 'translated';
+}
+
 export function registerAutoTranslation(strapi: any) {
   strapi.documents.use(async (context: any, next: () => Promise<any>) => {
     const result = await next();
-    const fields = fieldsByType[context.uid];
-    if (!fields || !['publish', 'create', 'update'].includes(context.action)) return result;
+    if (!fieldsByType[context.uid] || !['publish', 'create', 'update'].includes(context.action)) return result;
     if (context.action !== 'publish' && context.params?.status !== 'published') return result;
     const locale = context.params?.locale || 'uk';
     if (locale !== 'uk' && !(Array.isArray(locale) && locale.includes('uk'))) return result;
@@ -131,30 +160,7 @@ export function registerAutoTranslation(strapi: any) {
     if (!documentId) return result;
 
     try {
-      const documents = strapi.documents(context.uid);
-      const source = await documents.findOne({ documentId, locale: 'uk', status: 'published' });
-      if (!source) return result;
-      const existing = await documents.findOne({ documentId, locale: 'en' });
-      const key = `auto_translation_${context.uid}_${documentId}`;
-      const state = strapi.store({ type: 'core', name: 'school_site' });
-      const saved = await state.get({ key }) as string | { hash?: string; pending?: boolean } | null;
-      const previousHash = typeof saved === 'string' ? saved : saved?.hash;
-      const pending = typeof saved === 'object' && saved?.pending;
-      const currentFields = Object.fromEntries(fields.map((field) => [field, existing?.[field] ?? null]));
-      if (context.uid === 'api::event.event') currentFields.slug = existing?.slug ?? null;
-      // Preserve pre-existing translations and later manual edits.
-      if (existing && !pending && (!previousHash || previousHash !== fieldHash(currentFields))) return result;
-
-      const data: Record<string, string | null> = {};
-      for (const field of fields) {
-        const value = source[field];
-        data[field] = typeof value === 'string' ? await translateText(value) : null;
-      }
-      if (context.uid === 'api::event.event') data.slug = englishSlug(data.title || source.title, documentId);
-      // A failed write may leave an English draft. Keep it marked for a later retry.
-      await state.set({ key, value: { hash: previousHash, pending: true } });
-      await documents.update({ documentId, locale: 'en', data, status: 'published' });
-      await state.set({ key, value: { hash: fieldHash(data) } });
+      await syncEnglishTranslation(strapi, context.uid, documentId);
     } catch (error) {
       // The Ukrainian publication has already succeeded; keep it available and retry on the next publish.
       strapi.log.error(`Automatic English translation failed for ${context.uid}/${documentId}: ${error}`);

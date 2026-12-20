@@ -8,6 +8,7 @@
     "start": "strapi start",
     "build": "strapi build",
     "strapi": "strapi",
+    "translate:existing": "node scripts/translate-existing.cjs",
     "schedule:review": "node scripts/export-schedule-workbook.cjs"
   },
   "dependencies": {
