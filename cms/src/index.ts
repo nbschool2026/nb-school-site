@@ -4,9 +4,11 @@ import { ensureContentLocales } from './content-locales';
 import { registerDocumentPreviewConversion } from './document-preview-conversion';
 import scheduleImportRoutes from './admin/routes/schedule-import';
 import { migrateAnnouncementToBlocks } from './announcement-migration';
+import { registerAutoTranslation } from './auto-translate';
 
 export default {
   register({ strapi }) {
+    registerAutoTranslation(strapi);
     registerDocumentPreviewConversion(strapi);
     strapi.admin.routes['schedule-import'] = scheduleImportRoutes as any;
   },
