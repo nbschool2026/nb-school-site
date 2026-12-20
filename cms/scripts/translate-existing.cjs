@@ -92,7 +92,7 @@ async function main() {
         const saved = await app.store({ type: 'core', name: 'school_site' }).get({
           key: `auto_translation_${uid}_${documentId}`,
         });
-        if (english && !saved?.pending) {
+        if (english && !saved?.pending && !saved?.sourceHash) {
           existing += 1;
           continue;
         }

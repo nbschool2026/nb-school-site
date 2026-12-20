@@ -10,11 +10,14 @@ const sourcePath = resolve('src/auto-translate.ts');
 const compiled = ts.transpileModule(readFileSync(sourcePath, 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
-const moduleUnderTest = new Module(sourcePath);
-moduleUnderTest.filename = sourcePath;
-moduleUnderTest.paths = Module._nodeModulePaths(resolve('src'));
-moduleUnderTest._compile(compiled, sourcePath);
-const { translateText, registerAutoTranslation } = moduleUnderTest.exports;
+function loadModule() {
+  const moduleUnderTest = new Module(sourcePath);
+  moduleUnderTest.filename = sourcePath;
+  moduleUnderTest.paths = Module._nodeModulePaths(resolve('src'));
+  moduleUnderTest._compile(compiled, sourcePath);
+  return moduleUnderTest.exports;
+}
+const { translateText, registerAutoTranslation } = loadModule();
 
 test('MyMemory requests stay within 500 UTF-8 bytes and keep paragraph breaks', async () => {
   const previousFetch = global.fetch;
@@ -135,6 +138,56 @@ test('an incomplete English write is retried on the next Ukrainian publication',
     await publish();
     assert.equal(attempts, 2);
     assert.equal(errors.length, 1);
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
+
+test('completed text segments survive a quota failure and a new process', async () => {
+  const previousFetch = global.fetch;
+  const calls = [];
+  const source = {
+    documentId: 'resume123', title: 'Назва для продовження',
+    summary: 'Опис для продовження', content: null,
+  };
+  global.fetch = async (url) => {
+    calls.push(new URL(url).searchParams.get('q'));
+    if (calls.length === 2) return { ok: true, json: async () => ({ responseStatus: 429, responseDetails: 'quota exceeded' }) };
+    return { ok: true, json: async () => ({ responseStatus: 200, responseData: { translatedText: 'English' } }) };
+  };
+  const settings = new Map();
+  let english = null;
+  const strapi = {
+    documents: () => ({
+      findOne: async ({ locale }) => locale === 'uk' ? source : english,
+      update: async ({ data }) => { english = data; return data; },
+    }),
+    store: () => ({ get: async ({ key }) => settings.get(key), set: async ({ key, value }) => settings.set(key, value) }),
+  };
+  try {
+    await assert.rejects(loadModule().syncEnglishTranslation(strapi, 'api::event.event', source.documentId), /quota exceeded/);
+    assert.equal(calls.length, 2);
+    assert.equal(Object.keys(settings.values().next().value.segments).length, 1);
+    assert.equal(await loadModule().syncEnglishTranslation(strapi, 'api::event.event', source.documentId), 'translated');
+    assert.deepEqual(calls, [source.title, source.summary, source.summary]);
+    assert.equal(english.title, 'English');
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
+
+test('MyMemory quota warning inside HTTP 200 is not published as translation', async () => {
+  const previousFetch = global.fetch;
+  global.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      responseStatus: 200,
+      quotaFinished: true,
+      responseData: { translatedText: 'MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY' },
+    }),
+  });
+  try {
+    await assert.rejects(loadModule().translateText('Новий текст про вичерпаний ліміт'), /quota is exhausted/);
   } finally {
     global.fetch = previousFetch;
   }

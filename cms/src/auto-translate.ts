@@ -73,11 +73,20 @@ async function translateSegment(segment: string): Promise<string> {
   if (process.env.MYMEMORY_EMAIL) url.searchParams.set('de', process.env.MYMEMORY_EMAIL);
   const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
   if (!response.ok) throw new Error(`MyMemory returned HTTP ${response.status}`);
-  const result = await response.json() as { responseStatus?: number; responseDetails?: string; responseData?: { translatedText?: string } };
-  if (result.responseStatus !== 200 || !result.responseData?.translatedText) {
+  const result = await response.json() as {
+    responseStatus?: number | string;
+    responseDetails?: string;
+    quotaFinished?: boolean;
+    responseData?: { translatedText?: string };
+  };
+  const translatedText = result.responseData?.translatedText || '';
+  if (result.quotaFinished || /^MYMEMORY WARNING:/i.test(translatedText.trim())) {
+    throw new Error('MyMemory daily translation quota is exhausted');
+  }
+  if (Number(result.responseStatus) !== 200 || !translatedText) {
     throw new Error(`MyMemory translation failed: ${result.responseDetails || result.responseStatus || 'empty response'}`);
   }
-  return decodeEntities(result.responseData.translatedText);
+  return decodeEntities(translatedText);
 }
 
 function cachedTranslation(segment: string): Promise<string> {
@@ -93,7 +102,7 @@ function cachedTranslation(segment: string): Promise<string> {
   return pending;
 }
 
-export async function translateText(text: string): Promise<string> {
+export async function translateText(text: string, translate: (segment: string) => Promise<string> = cachedTranslation): Promise<string> {
   if (!text.trim()) return text;
   const translated: string[] = [];
   for (const segment of splitText(text)) {
@@ -104,7 +113,7 @@ export async function translateText(text: string): Promise<string> {
     const leading = segment.match(/^\s*/)?.[0] || '';
     const trailing = segment.match(/\s*$/)?.[0] || '';
     const content = segment.slice(leading.length, segment.length - trailing.length);
-    translated.push(`${leading}${await cachedTranslation(content)}${trailing}`);
+    translated.push(`${leading}${await translate(content)}${trailing}`);
   }
   return translated.join('');
 }
@@ -128,22 +137,51 @@ export async function syncEnglishTranslation(strapi: any, uid: string, documentI
   const existing = await documents.findOne({ documentId, locale: 'en' });
   const key = `auto_translation_${uid}_${documentId}`;
   const state = strapi.store({ type: 'core', name: 'school_site' });
-  const saved = await state.get({ key }) as string | { hash?: string; pending?: boolean } | null;
+  const saved = await state.get({ key }) as string | {
+    hash?: string;
+    pending?: boolean;
+    pendingHash?: string;
+    sourceHash?: string;
+    segments?: Record<string, string>;
+  } | null;
   const previousHash = typeof saved === 'string' ? saved : saved?.hash;
-  const pending = typeof saved === 'object' && saved?.pending;
+  const savedData = typeof saved === 'object' ? saved : null;
+  const pending = savedData?.pending;
   const currentFields = Object.fromEntries(fields.map((field) => [field, existing?.[field] ?? null]));
   if (uid === 'api::event.event') currentFields.slug = existing?.slug ?? null;
   // Preserve pre-existing translations and later manual edits.
-  if (existing && !pending && (!previousHash || previousHash !== fieldHash(currentFields))) return 'manual';
+  if (existing) {
+    const currentHash = fieldHash(currentFields);
+    if (!pending && (!previousHash || previousHash !== currentHash)) return 'manual';
+    if (pending && savedData?.pendingHash && currentHash !== previousHash && currentHash !== savedData.pendingHash) return 'manual';
+  }
+
+  const sourceFields = Object.fromEntries(fields.map((field) => [field, source[field] ?? null]));
+  const sourceHash = fieldHash({
+    provider: process.env.TRANSLATION_PROVIDER || 'mymemory',
+    url: process.env.LIBRETRANSLATE_URL || null,
+    fields: sourceFields,
+  });
+  const segments: Record<string, string> = savedData?.sourceHash === sourceHash ? { ...savedData.segments } : {};
+  // Record the unfinished job even if the first API call reaches the daily limit.
+  await state.set({ key, value: { hash: previousHash, sourceHash, segments } });
+  const translateAndSave = async (segment: string) => {
+    const segmentHash = fieldHash({ segment });
+    if (Object.prototype.hasOwnProperty.call(segments, segmentHash)) return segments[segmentHash];
+    const translated = await cachedTranslation(segment);
+    segments[segmentHash] = translated;
+    await state.set({ key, value: { hash: previousHash, sourceHash, segments } });
+    return translated;
+  };
 
   const data: Record<string, string | null> = {};
   for (const field of fields) {
     const value = source[field];
-    data[field] = typeof value === 'string' ? await translateText(value) : null;
+    data[field] = typeof value === 'string' ? await translateText(value, translateAndSave) : null;
   }
   if (uid === 'api::event.event') data.slug = englishSlug(data.title || source.title, documentId);
   // A failed write may leave an English draft. Keep it marked for a later retry.
-  await state.set({ key, value: { hash: previousHash, pending: true } });
+  await state.set({ key, value: { hash: previousHash, pending: true, pendingHash: fieldHash(data), sourceHash, segments } });
   await documents.update({ documentId, locale: 'en', data, status: 'published' });
   await state.set({ key, value: { hash: fieldHash(data) } });
   return 'translated';
